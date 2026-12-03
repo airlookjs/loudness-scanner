@@ -1,5 +1,6 @@
 /* See COPYING file for copyright and license details. */
 
+#include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #if LIBAVCODEC_VERSION_MAJOR >= 53
 #if LIBAVUTIL_VERSION_MAJOR > 52
@@ -19,30 +20,33 @@
 
 #define BUFFER_SIZE (192000 + AV_INPUT_BUFFER_PADDING_SIZE)
 
-static GMutex ffmpeg_mutex;
+/* FFmpeg 5.1 replaced channels/channel_layout with ch_layout; 7.0 removed
+ * the old fields. */
+#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(59, 24, 100)
+#define HAVE_CH_LAYOUT 1
+#endif
 
-// TODO: Fix deprecated FFmpeg API calls.
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+static GMutex ffmpeg_mutex;
 
 struct input_handle {
 	AVFormatContext *format_context;
 	AVCodecContext *codec_context;
-	AVCodec *codec;
+	AVCodec const *codec;
 	AVFrame *frame;
-	AVPacket packet;
-	AVPacket orig_packet;
+	AVPacket *packet;
 	int audio_stream;
 	int flushing;
-	int got_frame;
-	int packet_left;
 	float buffer[BUFFER_SIZE / 2 + 1];
 };
 
 static unsigned
 ffmpeg_get_channels(struct input_handle *ih)
 {
+#ifdef HAVE_CH_LAYOUT
+	return (unsigned)ih->codec_context->ch_layout.nb_channels;
+#else
 	return (unsigned)ih->codec_context->channels;
+#endif
 }
 
 static unsigned long
@@ -81,6 +85,9 @@ ffmpeg_open_file(struct input_handle *ih, char const *filename)
 
 	g_mutex_lock(&ffmpeg_mutex);
 	ih->format_context = NULL;
+	ih->codec_context = NULL;
+	ih->frame = NULL;
+	ih->packet = NULL;
 
 	if (avformat_open_input(&ih->format_context, filename, NULL, NULL) !=
 	    0) {
@@ -98,7 +105,7 @@ ffmpeg_open_file(struct input_handle *ih, char const *filename)
 	// Find the first audio stream
 	ih->audio_stream = -1;
 	for (j = 0; j < ih->format_context->nb_streams; ++j) {
-		if (ih->format_context->streams[j]->codec->codec_type ==
+		if (ih->format_context->streams[j]->codecpar->codec_type ==
 		    AVMEDIA_TYPE_AUDIO) {
 			ih->audio_stream = (int)j;
 			break;
@@ -109,9 +116,15 @@ ffmpeg_open_file(struct input_handle *ih, char const *filename)
 		g_mutex_unlock(&ffmpeg_mutex);
 		goto close_file;
 	}
-	// Get a pointer to the codec context for the audio stream
-	ih->codec_context =
-	    ih->format_context->streams[ih->audio_stream]->codec;
+	// Create a codec context from the audio stream's parameters
+	ih->codec_context = avcodec_alloc_context3(NULL);
+	if (ih->codec_context == NULL ||
+	    avcodec_parameters_to_context(ih->codec_context,
+		ih->format_context->streams[ih->audio_stream]->codecpar) < 0) {
+		fprintf(stderr, "Could not create the codec context!\n");
+		g_mutex_unlock(&ffmpeg_mutex);
+		goto close_file;
+	}
 
 	ih->codec_context->request_sample_fmt = AV_SAMPLE_FMT_FLT;
 
@@ -133,7 +146,7 @@ ffmpeg_open_file(struct input_handle *ih, char const *filename)
 	char *float_codec = g_malloc(
 	    strlen(ih->codec->name) + sizeof("float") + 1);
 	sprintf(float_codec, "%sfloat", ih->codec->name);
-	AVCodec *possible_float_codec = avcodec_find_decoder_by_name(
+	AVCodec const *possible_float_codec = avcodec_find_decoder_by_name(
 	    float_codec);
 	if (possible_float_codec) {
 		ih->codec = possible_float_codec;
@@ -147,31 +160,25 @@ ffmpeg_open_file(struct input_handle *ih, char const *filename)
 		goto close_file;
 	}
 
-#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(55, 28, 1)
 	ih->frame = av_frame_alloc();
-#else
-	ih->frame = avcodec_alloc_frame();
-#endif
-	if (!ih->frame) {
+	ih->packet = av_packet_alloc();
+	if (!ih->frame || !ih->packet) {
 		fprintf(stderr, "Could not allocate frame!\n");
 		g_mutex_unlock(&ffmpeg_mutex);
 		goto close_file;
 	}
 
-	av_init_packet(&ih->packet);
-	ih->packet.data = NULL;
-	ih->orig_packet.size = 0;
-
 	g_mutex_unlock(&ffmpeg_mutex);
 
 	ih->flushing = 0;
-	ih->got_frame = 0;
-	ih->packet_left = 0;
 
 	return 0;
 
 close_file:
 	g_mutex_lock(&ffmpeg_mutex);
+	av_packet_free(&ih->packet);
+	av_frame_free(&ih->frame);
+	avcodec_free_context(&ih->codec_context);
 	avformat_close_input(&ih->format_context);
 	g_mutex_unlock(&ffmpeg_mutex);
 	return 1;
@@ -180,15 +187,23 @@ close_file:
 static int
 ffmpeg_set_channel_map(struct input_handle *ih, int *st)
 {
-	if (!ih->codec_context->channel_layout) {
+#ifdef HAVE_CH_LAYOUT
+	if (ih->codec_context->ch_layout.order != AV_CHANNEL_ORDER_NATIVE) {
+		return 1;
+	}
+	uint64_t channel_layout = ih->codec_context->ch_layout.u.mask;
+#else
+	uint64_t channel_layout = ih->codec_context->channel_layout;
+#endif
+	if (!channel_layout) {
 		return 1;
 	}
 
 	unsigned int channel_map_index = 0;
 	int bit_counter = 0;
-	while (channel_map_index < (unsigned)ih->codec_context->channels) {
-		if (ih->codec_context->channel_layout & (1 << bit_counter)) {
-			switch (1 << bit_counter) {
+	while (channel_map_index < ffmpeg_get_channels(ih)) {
+		if (channel_layout & (1ULL << bit_counter)) {
+			switch (1ULL << bit_counter) {
 			case AV_CH_FRONT_LEFT:
 				st[channel_map_index] = EBUR128_LEFT;
 				break;
@@ -237,72 +252,51 @@ ffmpeg_get_total_frames(struct input_handle *ih)
 	return tmp <= 0.0 ? 0 : (size_t)(tmp + 0.5);
 }
 
-static int
-decode_packet(struct input_handle *ih)
+/* Sends the next audio packet to the decoder, or the flush packet at the end
+ * of the file. A packet the decoder rejects is skipped. */
+static void
+send_next_packet(struct input_handle *ih)
 {
-	int ret = 0;
-	ret = avcodec_decode_audio4(ih->codec_context, ih->frame,
-	    &ih->got_frame, &ih->packet);
-	if (ret < 0) {
-		fprintf(stderr, "Error in decoder!\n");
-		return ret;
+	for (;;) {
+		if (av_read_frame(ih->format_context, ih->packet) < 0) {
+			ih->flushing = 1;
+			avcodec_send_packet(ih->codec_context, NULL);
+			return;
+		}
+		if (ih->packet->stream_index != ih->audio_stream) {
+			av_packet_unref(ih->packet);
+			continue;
+		}
+		int ret = avcodec_send_packet(ih->codec_context, ih->packet);
+		av_packet_unref(ih->packet);
+		if (ret < 0) {
+			fprintf(stderr, "Error in decoder!\n");
+			continue;
+		}
+		return;
 	}
-
-	return FFMIN(ret, ih->packet.size);
 }
 
 static size_t
 ffmpeg_read_one_packet(struct input_handle *ih)
 {
-start:
-	if (ih->flushing) {
-		ih->packet.data = NULL;
-		ih->packet.size = 0;
-		decode_packet(ih);
-		if (!ih->got_frame) {
-			return 0;
-		}
-		goto write_to_buffer;
-	}
-
-	if (ih->packet_left) {
-		goto packet_left;
-	}
-
 	for (;;) {
-		if (av_read_frame(ih->format_context, &ih->packet) < 0) {
-			ih->flushing = 1;
-			goto start;
-		}
-		if (ih->packet.stream_index != ih->audio_stream) {
-			av_free_packet(&ih->packet);
+		int ret = avcodec_receive_frame(ih->codec_context, ih->frame);
+		if (ret == 0) {
+			if (ih->frame->nb_samples > 0) {
+				break;
+			}
 			continue;
 		}
-		break;
+		if (ret != AVERROR(EAGAIN) || ih->flushing) {
+			if (ret != AVERROR_EOF) {
+				fprintf(stderr, "Error in decoder!\n");
+			}
+			return 0;
+		}
+		send_next_packet(ih);
 	}
 
-	int ret;
-	ih->orig_packet = ih->packet;
-packet_left:
-	ret = decode_packet(ih);
-	if (ret < 0) {
-		goto free_packet;
-	}
-	ih->packet.data += ret;
-	ih->packet.size -= ret;
-	if (ih->packet.size > 0) {
-		ih->packet_left = 1;
-	} else {
-	free_packet:
-		av_free_packet(&ih->orig_packet);
-		ih->packet_left = 0;
-	}
-
-	if (!ih->got_frame) {
-		goto start;
-	}
-
-write_to_buffer:;
 	int nr_frames_read = ih->frame->nb_samples;
 	uint8_t **ed = ih->frame->extended_data;
 	uint8_t *data = ed[0];
@@ -312,9 +306,7 @@ write_to_buffer:;
 	float *data_float = (float *)data;
 	double *data_double = (double *)data;
 
-	/* TODO: fix this */
-	int channels = ih->codec_context->channels;
-	// channels = ih->frame->channels;
+	int channels = (int)ffmpeg_get_channels(ih);
 
 	if (ih->frame->nb_samples * channels >
 	    (int)(sizeof(ih->buffer) / sizeof(*ih->buffer))) {
@@ -415,7 +407,9 @@ static void
 ffmpeg_close_file(struct input_handle *ih)
 {
 	g_mutex_lock(&ffmpeg_mutex);
-	avcodec_close(ih->codec_context);
+	av_packet_free(&ih->packet);
+	av_frame_free(&ih->frame);
+	avcodec_free_context(&ih->codec_context);
 	avformat_close_input(&ih->format_context);
 	g_mutex_unlock(&ffmpeg_mutex);
 }
@@ -435,8 +429,6 @@ static void
 ffmpeg_exit_library(void)
 {
 }
-
-#pragma GCC diagnostic pop
 
 G_MODULE_EXPORT struct input_ops ip_ops = { ffmpeg_get_channels,
 	ffmpeg_get_samplerate, ffmpeg_get_buffer, ffmpeg_handle_init,
